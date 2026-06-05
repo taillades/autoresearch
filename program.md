@@ -20,7 +20,26 @@ Once you get confirmation, kick off the experimentation.
 
 ## Experimentation
 
-Each experiment runs on a single GPU. The training script runs for a **fixed time budget of 5 minutes** (wall clock training time, excluding startup/compilation). You launch it simply as: `uv run train.py`.
+Each experiment runs **data-parallel on 2 GPUs** (torchrun, 2 ranks). The training script runs for a **fixed time budget of 5 minutes** (wall clock training time, excluding startup/compilation). `train.py` shards the stream so each rank trains on disjoint data, averages gradients across ranks, and runs the fixed `evaluate_bpb` on rank 0.
+
+### Environment (this machine — `lambda-2xh100`)
+
+These are hard operational constraints for this box. Get them wrong and you waste runs.
+
+- **`uv` lives in `~/.local/bin`.** Prefix commands with `export PATH="$HOME/.local/bin:$PATH"` (or use the absolute path) so `uv` resolves.
+- **Use both GPUs (0 and 1) via torchrun.** Both H100s are free. Launch with `CUDA_VISIBLE_DEVICES=0,1 uv run torchrun --standalone --nproc_per_node=2 train.py`. (If the human says a GPU is taken, drop to `--nproc_per_node=1` and pin the free one.)
+- **2-GPU runs are only comparable to each other.** Disjoint striding roughly doubles tokens-seen in the fixed budget, so `val_bpb` is *not* comparable to single-GPU history or other people's runs. Always compare against the 2-GPU baseline (the first run on this branch), not the old single-GPU 0.9952.
+- **Need ~24 train shards.** Disjoint 2-rank striding consumes ~2× tokens; with too few shards the streams wrap and repeat data. If `~/.cache/autoresearch/data` has fewer than ~24 shards, run `uv run prepare.py --num-shards 24` first.
+- **Launch detached and poll the log — never stream it.** A foreground run that returns early kills the process group mid-training (observed: a run died at step ~187 with no traceback because of this). Launch with:
+
+  ```bash
+  export PATH="$HOME/.local/bin:$PATH"
+  cd ~/autoresearch
+  nohup env CUDA_VISIBLE_DEVICES=0,1 uv run torchrun --standalone --nproc_per_node=2 train.py > run.log 2>&1 &
+  ```
+
+  Then wait ~5.5 min (300s budget + ~30s startup/compile + eval) and read the result with `grep`. Do not `tee`, do not block on a foreground call for the full 5 min, and do not dump the per-step log into context (it's thousands of `\r`-joined lines — use `grep "^val_bpb:\|^peak_vram_mb:" run.log`).
+- The summary reports `num_gpus`, and `mfu_percent` / `total_tokens_M` are aggregated across both ranks. Watch `peak_vram_mb` (per-GPU) as you scale — the H100 has 80 GB but stay well under it.
 
 **What you CAN do:**
 - Modify `train.py` — this is the only file you edit. Everything is fair game: model architecture, optimizer, hyperparameters, training loop, batch size, model size, etc.
@@ -37,6 +56,27 @@ Each experiment runs on a single GPU. The training script runs for a **fixed tim
 **Simplicity criterion**: All else being equal, simpler is better. A small improvement that adds ugly complexity is not worth it. Conversely, removing something and getting equal or better results is a great outcome — that's a simplification win. When evaluating whether to keep a change, weigh the complexity cost against the improvement magnitude. A 0.001 val_bpb improvement that adds 20 lines of hacky code? Probably not worth it. A 0.001 val_bpb improvement from deleting code? Definitely keep. An improvement of ~0 but much simpler code? Keep.
 
 **The first run**: Your very first run should always be to establish the baseline, so you will run the training script as is.
+
+## Research direction
+
+The model in `train.py` is a tuned nanochat-style GPT (Muon+AdamW, value embeddings, sliding-window FA3 attention, logit softcap). All tunable knobs are the UPPERCASE constants at the top of the hyperparameter section (~lines 432–451): `DEPTH`, `ASPECT_RATIO`, `HEAD_DIM`, `WINDOW_PATTERN`, `TOTAL_BATCH_SIZE`, `DEVICE_BATCH_SIZE`, the per-group LRs, `WEIGHT_DECAY`, `ADAM_BETAS`, and the warmup/warmdown schedule.
+
+**Harness prerequisite — 2-GPU DDP.** This box has 2 free H100s. Before tuning, `train.py` is adapted to run data-parallel across both GPUs (torchrun, 2 ranks), and a fresh 2-GPU baseline is recorded. All tuning below happens on that 2-GPU harness so deltas reflect the real setup. (The fixed `val_bpb` eval in `prepare.py` is unchanged and run on rank 0.)
+
+Tune in two explicit phases — finish Phase 1 before moving to Phase 2. Within each phase, change **one knob at a time** so every `val_bpb` delta is attributable, and always compare against the current branch-best (not just the baseline).
+
+**Phase 1 — Hyperparameters (do these first):**
+1. **Learning rates**: sweep `MATRIX_LR` (Muon) and `EMBEDDING_LR` / `UNEMBEDDING_LR` / `SCALAR_LR`. Usually the single biggest, zero-complexity movers.
+2. **LR schedule**: `WARMUP_RATIO`, `WARMDOWN_RATIO`, `FINAL_LR_FRAC`.
+3. **Compute-optimal model size**: under the fixed 5-min budget, smaller models take more steps/tokens. Trade `DEPTH` (and `ASPECT_RATIO` / `HEAD_DIM` that set width) to find the sweet spot; watch `num_steps` / `total_tokens_M` vs `val_bpb`.
+4. **Batch size**: `TOTAL_BATCH_SIZE` (tokens/step) and `DEVICE_BATCH_SIZE` (per-GPU memory/throughput). Larger micro-batches can raise MFU; balance against fewer steps. Note the effective global batch is now `2 * TOTAL_BATCH_SIZE` across ranks.
+
+**Phase 2 — Training settings / optimizer (after Phase 1 has converged):**
+5. **Regularization**: `WEIGHT_DECAY` and its decay schedule, `ADAM_BETAS`.
+6. **Muon internals**: momentum schedule (`get_muon_momentum`), `ns_steps`, `beta2`.
+7. **Optimizer structure**: per-group LR ratios, optimizer variants, anything in `setup_optimizer` / `MuonAdamW`.
+
+**Phase 3 — Architecture (last, only if Phases 1–2 are exhausted):** `WINDOW_PATTERN`, `HEAD_DIM`, MLP ratio, value-embedding placement. Higher risk and complexity — weigh hard against the simplicity criterion above.
 
 ## Output format
 
@@ -96,7 +136,7 @@ LOOP FOREVER:
 1. Look at the git state: the current branch/commit we're on
 2. Tune `train.py` with an experimental idea by directly hacking the code.
 3. git commit
-4. Run the experiment: `uv run train.py > run.log 2>&1` (redirect everything — do NOT use tee or let output flood your context)
+4. Run the experiment **detached** (see Environment section): `nohup env CUDA_VISIBLE_DEVICES=1 uv run train.py > run.log 2>&1 &`, then sleep ~5.5 min before reading. Redirect everything — do NOT use tee or let output flood your context.
 5. Read out the results: `grep "^val_bpb:\|^peak_vram_mb:" run.log`
 6. If the grep output is empty, the run crashed. Run `tail -n 50 run.log` to read the Python stack trace and attempt a fix. If you can't get things to work after more than a few attempts, give up.
 7. Record the results in the tsv (NOTE: do not commit the results.tsv file, leave it untracked by git)
